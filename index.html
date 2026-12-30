@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#ffffff">
+<meta name="color-scheme" content="only light">
+<title>Anmeldung</title>
+<link rel="icon" href="data:,">
+<style>body{margin:0;min-height:100vh;min-height:100dvh;display:grid;place-items:center;background:#fff;color:#111;font:20px system-ui}form{display:grid;gap:16px;width:min(320px,80vw)}input,button{font:inherit;padding:14px 16px;border-radius:12px;border:1px solid #ccc;box-sizing:border-box;width:100%}button{background:#111;color:#fff;border:0}button:disabled{opacity:.5}p{margin:0;color:#b00020}p:empty,[hidden]{display:none!important}</style>
+</head>
+<body>
+<form hidden><label for="w">Passwort</label><input id="w" name="wort" type="password" autocapitalize="off" autocorrect="off" spellcheck="false" required><p role="alert"></p><button>Öffnen</button></form>
+<script type="module">
+const ORT = new URL("./", self.document ? document.baseURI : self.location.href), NAME = "zugang " + ORT.pathname, STUECK = 1048576 + 28;
+const text = new TextEncoder(), pause = (ms) => new Promise((g) => setTimeout(g, ms));
+const merkzettel = (art, f) => new Promise((gut, schlecht) => {
+  const o = indexedDB.open(NAME, 1);
+  o.onupgradeneeded = () => o.result.createObjectStore("z");
+  o.onerror = () => schlecht(o.error);
+  o.onsuccess = () => { const v = o.result.transaction("z", art), a = f(v.objectStore("z")); v.oncomplete = () => (o.result.close(), gut(a.result)); v.onabort = v.onerror = () => (o.result.close(), schlecht(v.error)); };
+});
+const gemerkt = (k) => merkzettel("readonly", (z) => z.get(k)).catch(() => undefined), merke = (k, w) => merkzettel("readwrite", (z) => z.put(w, k));
+
+let lager = null;
+const imLager = () => (lager ??= self.caches ? caches.open(NAME).catch(() => null) : Promise.resolve(null));
+async function ausNetz(pfad, wie) {
+  for (let i = 0; ; i++) {
+    const r = await fetch(new URL(pfad, ORT), { credentials: "omit", referrerPolicy: "no-referrer", ...wie }).catch(() => null);
+    if (r?.ok) return r;
+    if (r?.status === 404) throw Object.assign(new Error("fehlt"), { weg: true });
+    if (i > 1) throw new Error("Netz");
+    await pause(400 * (i + 1));
+  }
+}
+async function tor(frisch) {
+  const l = await imLager(), u = new URL("tor.json", ORT).href, alt = async () => (await l?.match(u))?.json();
+  if (!frisch) { const t = await alt(); if (t) return t; }
+  try {
+    const r = await Promise.race([ausNetz("tor.json", { cache: "no-store" }), pause(6000).then(() => { throw new Error("Netz"); })]), b = await r.blob();
+    const t = JSON.parse(await b.text());
+    await l?.put(u, new Response(b)).catch(() => {});
+    return t;
+  } catch (f) { const t = await alt(); if (t) return t; throw f; }
+}
+async function lade(name) {
+  const l = await imLager(), u = new URL("d/" + name, ORT).href, da = await l?.match(u).catch(() => null);
+  if (da) return da.blob();
+  const b = await (await ausNetz("d/" + name, { cache: l ? "no-store" : "default" })).blob();
+  l?.put(u, new Response(b)).catch(() => {}); // voller Speicher: dann eben ohne
+  return b;
+}
+async function klar(schluessel, pfad, [namen, art, gepackt, zahl], e) {
+  const alles = new Blob(await Promise.all(namen.map(lade)));
+  const stueck = async (i) => {
+    const b = await alles.slice(i * STUECK, (i + 1) * STUECK).arrayBuffer();
+    return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(b, 0, 12), additionalData: text.encode([namen[0], pfad, i, zahl].join("\n")) }, schluessel, new Uint8Array(b, 12)));
+  };
+  let koerper = await stueck(0), i = 1;
+  if (zahl > 1) {
+    const erstes = koerper;
+    let fertig;
+    e?.waitUntil(new Promise((g) => (fertig = g))); // sonst darf der Browser den Dienst mitten im Strom beenden
+    koerper = new ReadableStream({
+      start(c) { c.enqueue(erstes); },
+      async pull(c) { try { c.enqueue(await stueck(i++)); if (i === zahl) { c.close(); fertig?.(); } } catch (f) { fertig?.(); throw f; } },
+      cancel() { fertig?.(); },
+    });
+  }
+  if (gepackt) koerper = await new Response(new Response(koerper).body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+  return new Response(koerper, { headers: { "Content-Type": art } });
+}
+async function oeffne(schluessel, t) { return { schluessel, liste: await (await klar(schluessel, "", t.liste)).json() }; }
+let offen = null;
+async function gemerkterTresor(frisch) {
+  const z = await gemerkt("schluessel");
+  if (!z) return null;
+  const t = await tor(frisch);
+  return t.salz === z.salz ? oeffne(z.schluessel, t) : null;
+}
+function tresorAuf(frisch) {
+  const o = (offen = gemerkterTresor(frisch)), weg = () => { if (offen === o) offen = null; };
+  o.then((x) => x || weg(), weg);
+  return o;
+}
+async function antwort(pfad, e) {
+  const fehlt = () => new Response(null, { status: 404 }), eintrag = (o) => o && Object.hasOwn(o.liste, pfad) && o.liste[pfad];
+  try {
+    let o = await (offen ?? tresorAuf(false)), x = eintrag(o);
+    if (!x) return fehlt();
+    try { return await klar(o.schluessel, pfad, x, e); } catch (f) {
+      if (f.weg) { o = await tresorAuf(true); x = eintrag(o); if (!x) return fehlt(); } // inzwischen gilt eine neue Fassung
+      else if (f.name === "OperationError") { const l = await imLager(); for (const n of x[0]) await l?.delete(new URL("d/" + n, ORT).href); } // beschädigt gespeichert: neu holen
+      else throw f;
+      return await klar(o.schluessel, pfad, x, e);
+    }
+  } catch { return new Response(null, { status: 503 }); }
+}
+async function raeumeAuf({ liste }) {
+  const l = await imLager(), t = await tor(false), gilt = new Set([...t.liste[0], ...Object.values(liste).flatMap((x) => x[0])]);
+  for (const q of (await l?.keys()) ?? []) { const n = /\/d\/([^/]+)$/.exec(q.url)?.[1]; if (n && !gilt.has(n)) await l.delete(q); }
+}
+async function abmelden(name) {
+  await self.caches?.delete(name).catch(() => {});
+  await new Promise((g) => { const a = indexedDB.deleteDatabase(name); a.onsuccess = a.onerror = a.onblocked = g; });
+  addEventListener("pagehide", () => { for (const k of Object.keys(localStorage)) if (/^[a-z0-9]+-(bild|eigenbilder|claude)$/.test(k)) localStorage.removeItem(k); });
+  location.replace("./");
+}
+const form = document.querySelector("form"), feld = form.querySelector("input"), schild = form.querySelector("label"), meldung = form.querySelector("p"), knopf = form.querySelector("button");
+const linkAus = (s) => { const m = /(?:^|#)([\w-]{43})$/.exec(s.trim()); return m && Uint8Array.from(atob(m[1].replaceAll("-", "+").replaceAll("_", "/") + "="), (z) => z.charCodeAt(0)); };
+const passt = async (link, t) => !!link && btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array([...text.encode("salz"), ...link])), 0, 16))) === t.salz;
+async function schluesselAus(link, wort, t) {
+  const roh = await crypto.subtle.importKey("raw", new Uint8Array([...link, ...text.encode(wort.trim().toLowerCase().normalize("NFC"))]), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: Uint8Array.from(atob(t.salz), (z) => z.charCodeAt(0)), iterations: t.runden }, roh, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+}
+const dienst = navigator.serviceWorker ? navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(() => Promise.race([navigator.serviceWorker.ready.then(() => true), pause(8000).then(() => false)])).catch(() => false) : Promise.resolve(false);
+
+let link = null, t = null;
+const sag = (s) => { meldung.textContent = s; }, zeige = () => {
+  schild.textContent = link ? "Passwort" : "Link aus der Nachricht"; knopf.textContent = link ? "Öffnen" : "Weiter";
+  feld.type = link ? "password" : "text"; feld.autocomplete = link ? "current-password" : "off"; feld.value = "";
+  form.hidden = false; feld.focus();
+};
+form.onsubmit = async (e) => {
+  e.preventDefault(); sag(""); knopf.disabled = true;
+  try {
+    if (!t) { t = await tor(true); if (link && !(await passt(link, t))) { link = null; return zeige(); } }
+    if (!link) {
+      const l = linkAus(feld.value);
+      if (!(await passt(l, t))) return sag(l ? "Dieser Link gilt nicht mehr" : "Der Link ist nicht vollständig");
+      link = l; await merke("link", l).catch(() => {}); return zeige();
+    }
+    const schluessel = await schluesselAus(link, feld.value, t);
+    let o; try { o = await oeffne(schluessel, t); } catch (f) { if (f.name !== "OperationError") throw f; sag("Falsches Passwort"); return feld.select(); }
+    const gespeichert = await merke("schluessel", { salz: t.salz, schluessel }).then(() => true, () => false);
+    navigator.storage?.persist?.().catch(() => {});
+    await los(o, gespeichert);
+  } catch { t = null; sag("Keine Verbindung"); } finally { knopf.disabled = false; }
+};
+async function los(o, gespeichert) {
+  let zuletzt = Date.now(); // gerade erst neu geladen und wieder hier: der Dienst greift nicht
+  try { zuletzt = +sessionStorage.getItem(NAME); sessionStorage.setItem(NAME, Date.now()); } catch { /* ohne Speicher auch ohne Dienst */ }
+  if (gespeichert && Date.now() - zuletzt > 10000 && (await dienst)) { location.reload(); return new Promise(() => {}); }
+  return inDieserSeite(o);
+}
+async function inDieserSeite(o) {
+  offen = Promise.resolve(o);
+  const pfadVon = (u) => u.origin === ORT.origin && u.pathname.startsWith(ORT.pathname) && decodeURIComponent(u.pathname.slice(ORT.pathname.length));
+  const hole = async (p) => { const r = await antwort(p); if (!r.ok) throw new Error(r.status + " " + p); return r.blob(); }, bei = (a, von = ORT) => hole(pfadVon(new URL(a, von))), echt = self.fetch.bind(self);
+  self.fetch = (a, w) => { const p = pfadVon(new URL(a?.url ?? a, document.baseURI)); return p && !/^(d\/|tor\.json$)/.test(p) ? antwort(p) : echt(a, w); };
+  globalThis.tresor = { hole, abmelden: () => abmelden(NAME) };
+  document.addEventListener("click", (e) => { // weitere Seiten des Baus, ohne Dienst als blob:
+    const a = e.target.closest?.("a[href]"), p = a && pfadVon(new URL(a.href));
+    if (!p || !Object.hasOwn(o.liste, p)) return;
+    e.preventDefault(); const w = open();
+    hole(p).then((b) => { w.location = URL.createObjectURL(b); }, () => w?.close());
+  }, true);
+  const d = new DOMParser().parseFromString(await (await hole("index.html")).text(), "text/html"), stile = [];
+  for (const s of d.querySelectorAll("style, link[rel=stylesheet]")) {
+    if (s.localName === "style") { stile.push(s.textContent); continue; }
+    const von = new URL(s.getAttribute("href"), ORT); let c = await (await hole(pfadVon(von))).text();
+    for (const [ganz, , ziel] of [...c.matchAll(/url\((["']?)(?!data:|blob:|#)([^"')]+)\1\)/g)]) c = c.replaceAll(ganz, `url("${URL.createObjectURL(await bei(ziel, von))}")`);
+    stile.push(c);
+  }
+  const js = await (await bei(d.querySelector("script[src]").getAttribute("src"))).text();
+  raeumeAuf(o).catch(() => {});
+  document.head.querySelector("style").remove();
+  for (const c of stile) document.head.append(Object.assign(document.createElement("style"), { textContent: c }));
+  document.title = d.title; document.body.innerHTML = d.body.innerHTML;
+  await import(URL.createObjectURL(new Blob([js.replaceAll("import.meta.url", "document.baseURI")], { type: "text/javascript" }))); // aus blob: heraus lässt sich keine Adresse bilden
+}
+
+addEventListener("hashchange", () => location.hash && location.reload());
+(async () => {
+  const neu = linkAus(location.hash);
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+  if (!self.crypto?.subtle || !self.indexedDB || !self.DecompressionStream || !Object.hasOwn) { sag("Dieser Browser ist zu alt. Bitte das Gerät aktualisieren."); for (const x of [schild, feld, knopf]) x.hidden = true; form.hidden = false; return; }
+  const alt = await gemerkt("link");
+  try {
+    t = await tor(true);
+    link = (await passt(neu, t)) ? neu : (await passt(alt, t)) ? alt : null;
+    if (neu && !link) sag("Dieser Link gilt nicht mehr");
+  } catch { link = neu ?? alt ?? null; sag("Keine Verbindung"); }
+  if (neu && link === neu) await merke("link", neu).catch(() => {});
+  const o = t && (await tresorAuf(false).catch((f) => { if (f.name !== "OperationError") sag("Keine Verbindung"); }));
+  if (o) await los(o, true); else zeige();
+})();
+</script>
+</body>
+</html>
